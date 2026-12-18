@@ -1,0 +1,26 @@
+#!/usr/bin/env bash
+# Stub de systemctl para tests: registra llamadas y simula estados
+# vía variables STUB_SYSTEMCTL_FAIL (lista separada por comas de
+# subcomandos que fallan) y STUB_SYSTEMCTL_ACTIVE (active|inactive).
+if [ -n "${AFTERWAVE_STUB_LOG:-}" ]; then
+    echo "systemctl $*" >> "$AFTERWAVE_STUB_LOG"
+fi
+sub=""
+for arg in "$@"; do
+    case "$arg" in
+        --user|--now) ;;
+        *) sub="$arg"; break ;;
+    esac
+done
+case ",${STUB_SYSTEMCTL_FAIL:-}," in
+    *",$sub,"*)
+        echo "Failed to $sub unit (simulado)" >&2
+        exit 1
+        ;;
+esac
+if [ "$sub" = "is-active" ]; then
+    echo "${STUB_SYSTEMCTL_ACTIVE:-active}"
+    [ "${STUB_SYSTEMCTL_ACTIVE:-active}" = "active" ]
+    exit $?
+fi
+exit 0

@@ -1,0 +1,219 @@
+#!/usr/bin/env python3
+"""Stub de pactl para tests: simula módulos/dispositivos/streams en un
+JSON (AFTERWAVE_STUB_STATE) y registra cada llamada (AFTERWAVE_STUB_LOG).
+Nunca toca el audio real."""
+import json
+import os
+import re
+import sys
+
+STATE_FILE = os.environ["AFTERWAVE_STUB_STATE"]
+LOG_FILE = os.environ.get("AFTERWAVE_STUB_LOG", "")
+
+
+def default_state():
+    return {
+        "modules": [
+            {"index": 90, "name": "module-loopback",
+             "argument": "source=src_webcam sink=sink_hdmi latency_msec=10"},
+            {"index": 91, "name": "module-null-sink",
+             "argument": "sink_name=obs_bus"},
+        ],
+        "sinks": [
+            {"index": 1, "name": "sink_a", "properties": {}},
+            {"index": 2, "name": "sink_b", "properties": {}},
+            {"index": 3, "name": "sink_hdmi", "properties": {}},
+            {"index": 4, "name": "obs_bus", "properties": {"node.virtual": "true"}},
+        ],
+        "sources": [
+            {"index": 1, "name": "src_a", "properties": {}},
+            {"index": 2, "name": "src_b", "properties": {}},
+            {"index": 3, "name": "src_webcam", "properties": {}},
+        ],
+        "sink_inputs": [
+            {"index": 10, "sink": 1,
+             "properties": {"media.name": "Spotify", "application.name": "Spotify"}},
+            {"index": 11, "sink": 3,
+             "properties": {"media.name": "Video HDMI", "application.name": "mpv"}},
+        ],
+        "source_outputs": [
+            {"index": 20, "source": 1,
+             "properties": {"media.name": "Discord", "application.name": "Discord"}},
+            {"index": 21, "source": 3,
+             "properties": {"media.name": "OBS", "application.name": "OBS"}},
+        ],
+        "default_sink": "sink_a",
+        "default_source": "src_a",
+        "next_id": 100,
+        "next_index": 50,
+        "fail_load_contains": None,
+        "fail_unload_ids": [],
+        "fail_set_default_sink": False,
+    }
+
+
+def load():
+    if os.path.exists(STATE_FILE):
+        with open(STATE_FILE) as fh:
+            return json.load(fh)
+    state = default_state()
+    save(state)
+    return state
+
+
+def save(state):
+    with open(STATE_FILE, "w") as fh:
+        json.dump(state, fh)
+
+
+def public(items):
+    return [{k: v for k, v in item.items() if not k.startswith("_")}
+            for item in items]
+
+
+def find(items, key, value):
+    for item in items:
+        if str(item.get(key)) == str(value):
+            return item
+    return None
+
+
+def remove_module(state, module):
+    state["modules"] = [m for m in state["modules"]
+                         if m["index"] != module["index"]]
+    arg = module.get("argument", "")
+    for key, coll in (("sink_name", "sinks"), ("source_name", "sources")):
+        match = re.search(r"(?:^|\s)%s=([^\s\"]+)" % key, arg)
+        if match:
+            name = match.group(1)
+            state[coll] = [d for d in state[coll] if d["name"] != name]
+            state["sources"] = [d for d in state["sources"]
+                                 if d["name"] != name + ".monitor"]
+    state["sink_inputs"] = [s for s in state["sink_inputs"]
+                             if s.get("_module") != module["index"]]
+    state["source_outputs"] = [s for s in state["source_outputs"]
+                                if s.get("_module") != module["index"]]
+
+
+def main(argv):
+    if LOG_FILE:
+        with open(LOG_FILE, "a") as fh:
+            fh.write("pactl " + " ".join(argv) + "\n")
+    args = [a for a in argv if a != "--format=json"]
+    state = load()
+    if not args:
+        return 1
+    cmd = args[0]
+
+    if cmd == "info":
+        print("Server String: /run/user/1000/pulse/native")
+        print("Default Sink: %s" % state["default_sink"])
+        print("Default Source: %s" % state["default_source"])
+        return 0
+    if cmd == "get-default-sink":
+        print(state["default_sink"])
+        return 0
+    if cmd == "get-default-source":
+        print(state["default_source"])
+        return 0
+    if cmd in ("set-default-sink", "set-default-source"):
+        kind = "sinks" if cmd.endswith("sink") else "sources"
+        if cmd == "set-default-sink" and state.get("fail_set_default_sink"):
+            print("Fallo simulado", file=sys.stderr)
+            return 1
+        if find(state[kind], "name", args[1]) is None:
+            print("No such entity", file=sys.stderr)
+            return 1
+        state["default_sink" if kind == "sinks" else "default_source"] = args[1]
+        save(state)
+        return 0
+    if cmd == "list":
+        coll = {"modules": "modules", "sinks": "sinks", "sources": "sources",
+                "sink-inputs": "sink_inputs",
+                "source-outputs": "source_outputs"}[args[1]]
+        print(json.dumps(public(state[coll])))
+        return 0
+    if cmd == "load-module":
+        name, mod_args = args[1], args[2:]
+        joined = " ".join(mod_args)
+        fail = state.get("fail_load_contains")
+        if fail and fail in (name + " " + joined):
+            print("Fallo de carga simulado", file=sys.stderr)
+            return 1
+        mod_id = state["next_id"]
+        state["next_id"] += 1
+        state["modules"].append(
+            {"index": mod_id, "name": name, "argument": joined})
+        kv = dict(re.findall(r"(\w+)=([^\s\"]+)", joined))
+        if name == "module-null-sink" and "sink_name" in kv:
+            virtual = "true" if "node.virtual=true" in joined else "false"
+            state["sinks"].append({
+                "index": state["next_index"], "name": kv["sink_name"],
+                "properties": {"node.virtual": virtual}})
+            state["next_index"] += 1
+            state["sources"].append({
+                "index": state["next_index"], "name": kv["sink_name"] + ".monitor",
+                "properties": {"node.virtual": virtual}})
+            state["next_index"] += 1
+        if name == "module-remap-source" and "source_name" in kv:
+            state["sources"].append({
+                "index": state["next_index"], "name": kv["source_name"],
+                "properties": {"node.virtual": "false"}})
+            state["next_index"] += 1
+        if name == "module-loopback":
+            sink = find(state["sinks"], "name", kv.get("sink", ""))
+            source = find(state["sources"], "name", kv.get("source", ""))
+            if sink is not None:
+                state["sink_inputs"].append({
+                    "index": state["next_index"], "sink": sink["index"],
+                    "_module": mod_id,
+                    "properties": {"media.name": "Loopback from %s" % kv.get("source", "")}})
+                state["next_index"] += 1
+            if source is not None:
+                state["source_outputs"].append({
+                    "index": state["next_index"], "source": source["index"],
+                    "_module": mod_id,
+                    "properties": {"media.name": "Loopback to %s" % kv.get("sink", "")}})
+                state["next_index"] += 1
+        save(state)
+        print(mod_id)
+        return 0
+    if cmd == "unload-module":
+        target = args[1]
+        if target.isdigit():
+            if int(target) in state.get("fail_unload_ids", []):
+                print("Fallo de descarga simulado", file=sys.stderr)
+                return 1
+            module = find(state["modules"], "index", target)
+            if module is None:
+                print("No such entity", file=sys.stderr)
+                return 1
+            remove_module(state, module)
+        else:
+            # Como el pactl real: descargar por nombre descarga TODOS
+            # los módulos con ese nombre. Los tests comprueban que el
+            # script nunca hace esto.
+            for module in [m for m in state["modules"] if m["name"] == target]:
+                remove_module(state, module)
+        save(state)
+        return 0
+    if cmd in ("move-sink-input", "move-source-output"):
+        streams = state["sink_inputs" if cmd == "move-sink-input"
+                        else "source_outputs"]
+        devices = state["sinks" if cmd == "move-sink-input" else "sources"]
+        field = "sink" if cmd == "move-sink-input" else "source"
+        stream = find(streams, "index", args[1])
+        device = find(devices, "name", args[2])
+        if stream is None or device is None:
+            print("No such entity", file=sys.stderr)
+            return 1
+        stream[field] = device["index"]
+        save(state)
+        return 0
+    print("stub pactl: comando no soportado: %s" % " ".join(args),
+          file=sys.stderr)
+    return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

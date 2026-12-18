@@ -1,5 +1,4 @@
 #!/usr/bin/env python3
-import json
 import subprocess
 import sys
 import os
@@ -7,34 +6,33 @@ import tty
 import termios
 import select
 
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from afterwave_lib import (  # noqa: E402
+    AudioError,
+    format_config,
+    list_device_names,
+    pactl_json,
+    parse_config,
+)
+
 CONFIG_FILE = os.path.expanduser("~/.combined_headsets.conf")
 SERVICE_NAME = "combine-headsets.service"
+COMBINED_SINK_NAME = "double_headsets_playback"
+COMBINED_SOURCE_NAME = "double_headsets_mic_source"
 
 def run_cmd(cmd):
-    proc = subprocess.run(cmd, capture_output=True, text=True)
+    try:
+        proc = subprocess.run(cmd, capture_output=True, text=True)
+    except FileNotFoundError:
+        return 127, "", "no se encontró el comando '%s'" % cmd[0]
     return proc.returncode, proc.stdout, proc.stderr
 
 def get_audio_devices():
-    # Obtener Sinks (Salidas)
-    ret_sink, out_sink, _ = run_cmd(['pactl', '--format=json', 'list', 'sinks'])
-    sinks = []
-    if ret_sink == 0 and out_sink.strip():
-        try:
-            data = json.loads(out_sink)
-            if isinstance(data, dict): data = [data]
-            sinks = data
-        except: pass
-
-    # Obtener Sources (Entradas)
-    ret_source, out_source, _ = run_cmd(['pactl', '--format=json', 'list', 'sources'])
-    sources = []
-    if ret_source == 0 and out_source.strip():
-        try:
-            data = json.loads(out_source)
-            if isinstance(data, dict): data = [data]
-            sources = data
-        except: pass
-
+    """Dispositivos según pactl. Lanza AudioError con la causa real
+    (falta pactl, servidor caído...) en vez de devolver listas vacías
+    que se diagnosticaban como 'no hay dispositivos'."""
+    sinks = pactl_json(['list', 'sinks'])
+    sources = pactl_json(['list', 'sources'])
     return sinks, sources
 
 def filter_devices(sinks, sources):
@@ -59,21 +57,61 @@ def filter_devices(sinks, sources):
     return physical_sinks, physical_sources
 
 def read_current_config():
-    import re
-    selected_sinks = set()
-    selected_sources = set()
-    if os.path.exists(CONFIG_FILE):
-        try:
-            with open(CONFIG_FILE, 'r') as f:
-                content = f.read()
-            sinks_match = re.search(r'COMBINED_SINKS=\(\s*(.*?)\s*\)', content, re.DOTALL)
-            if sinks_match:
-                selected_sinks = set(re.findall(r'"([^"]*)"', sinks_match.group(1)))
-            sources_match = re.search(r'COMBINED_SOURCES=\(\s*(.*?)\s*\)', content, re.DOTALL)
-            if sources_match:
-                selected_sources = set(re.findall(r'"([^"]*)"', sources_match.group(1)))
-        except: pass
-    return selected_sinks, selected_sources
+    """Selección guardada (formato nuevo o antiguo). Si la config está
+    corrupta se avisa en vez de fingir que no había nada seleccionado."""
+    if not os.path.exists(CONFIG_FILE):
+        return set(), set()
+    with open(CONFIG_FILE, 'r') as f:
+        sinks, sources = parse_config(f.read())
+    return set(sinks), set(sources)
+
+def apply_selection(selected_sinks, selected_sources):
+    """Escribe la config y aplica el cambio verificando el resultado.
+    Devuelve (ok, mensaje); nunca declara éxito sin comprobar."""
+    try:
+        content = format_config(selected_sinks, selected_sources)
+    except ValueError as e:
+        return False, "Configuración no válida: %s" % e
+    try:
+        with open(CONFIG_FILE, 'w') as f:
+            f.write(content)
+    except OSError as e:
+        return False, "Error al escribir la configuración en %s: %s" % (CONFIG_FILE, e)
+
+    if not selected_sinks and not selected_sources:
+        ret, _, err = run_cmd(['systemctl', '--user', 'stop', SERVICE_NAME])
+        if ret != 0:
+            return False, ("Configuración guardada sin dispositivos, pero no se "
+                           "pudo detener el servicio: %s" % err.strip())
+        return True, "Combinación desactivada."
+
+    ret, _, err = run_cmd(['systemctl', '--user', 'restart', SERVICE_NAME])
+    if ret != 0:
+        hint = ""
+        if 'not found' in err.lower() or 'no such' in err.lower():
+            hint = " ¿Has ejecutado ./install.sh?"
+        return False, ("Configuración guardada, pero el servicio no arrancó: %s%s "
+                       "Revisa: journalctl --user -u %s"
+                       % (err.strip(), hint, SERVICE_NAME))
+
+    # Verificar: servicio activo y dispositivos combinados presentes.
+    ret, out, _ = run_cmd(['systemctl', '--user', 'is-active', SERVICE_NAME])
+    if ret != 0 or out.strip() != 'active':
+        return False, ("El servicio no quedó activo (estado: %s). "
+                       "Revisa: journalctl --user -u %s"
+                       % (out.strip() or 'desconocido', SERVICE_NAME))
+    try:
+        if selected_sinks and COMBINED_SINK_NAME not in list_device_names('sink'):
+            return False, ("El servicio arrancó pero la salida combinada no "
+                           "aparece en pactl. Revisa: journalctl --user -u %s"
+                           % SERVICE_NAME)
+        if selected_sources and COMBINED_SOURCE_NAME not in list_device_names('source'):
+            return False, ("El servicio arrancó pero el micrófono combinado no "
+                           "aparece en pactl. Revisa: journalctl --user -u %s"
+                           % SERVICE_NAME)
+    except AudioError as e:
+        return False, "No se pudo verificar el resultado: %s" % e
+    return True, "¡Combinación de dispositivos de audio aplicada!"
 
 def get_key(timeout=0.1):
     fd = sys.stdin.fileno()
@@ -205,30 +243,52 @@ def main():
     YELLOW = "\033[1;33m"
     RESET = "\033[0m"
 
+    if not sys.stdin.isatty():
+        print(f"{RED}El selector necesita un terminal interactivo.{RESET}")
+        return 1
+
     # Ocultar cursor del terminal para la interfaz
     sys.stdout.write("\033[?25l")
     sys.stdout.flush()
 
+    exit_code = 0
     try:
-        sinks, sources = get_audio_devices()
+        try:
+            sinks, sources = get_audio_devices()
+            selected_sinks, selected_sources = read_current_config()
+        except AudioError as e:
+            print(f"{RED}Error de audio: {e}{RESET}")
+            return 1
+        except (OSError, ValueError) as e:
+            print(f"{RED}Error leyendo la configuración actual ({CONFIG_FILE}): {e}{RESET}")
+            return 1
         physical_sinks, physical_sources = filter_devices(sinks, sources)
 
-        if not physical_sinks and not physical_sources:
+        if not physical_sinks and not physical_sources \
+                and not selected_sinks and not selected_sources:
             print(f"{RED}No se encontraron dispositivos de audio físicos conectados.{RESET}")
-            return
+            return 1
 
-        # Leer selección actual para marcar por defecto
-        selected_sinks, selected_sources = read_current_config()
-
-        # Construir lista plana de elementos para la interfaz
+        # Construir lista plana de elementos para la interfaz. Los
+        # dispositivos seleccionados pero desconectados se muestran
+        # marcados para poder deseleccionarlos (antes quedaban
+        # seleccionados para siempre, invisibles).
         items = []
+        present_sinks = {s['name'] for s in physical_sinks}
+        present_sources = {s['name'] for s in physical_sources}
         for s in physical_sinks:
             items.append({
                 'type': 'sink',
                 'name': s['name'],
                 'desc': s['desc']
             })
-        if physical_sinks and physical_sources:
+        for name in sorted(selected_sinks - present_sinks):
+            items.append({
+                'type': 'sink',
+                'name': name,
+                'desc': f"{name} (desconectado)"
+            })
+        if (physical_sinks or selected_sinks) and (physical_sources or selected_sources):
             items.append({
                 'type': 'divider'
             })
@@ -237,6 +297,12 @@ def main():
                 'type': 'source',
                 'name': src['name'],
                 'desc': src['desc']
+            })
+        for name in sorted(selected_sources - present_sources):
+            items.append({
+                'type': 'source',
+                'name': name,
+                'desc': f"{name} (desconectado)"
             })
 
         current_idx = 0
@@ -291,38 +357,12 @@ def main():
             elif key == 'enter':
                 sys.stdout.write("\033[H\033[2J")
                 print(f"{BLUE}Aplicando configuración...{RESET}")
-                
-                # Escribir archivo de configuración
-                config_content = "# Archivo generado automáticamente por seleccionar_audio.py\n"
-                config_content += "COMBINED_SINKS=(\n"
-                for s in selected_sinks:
-                    config_content += f"  \"{s}\"\n"
-                config_content += ")\n\n"
-                
-                config_content += "COMBINED_SOURCES=(\n"
-                for src in selected_sources:
-                    config_content += f"  \"{src}\"\n"
-                config_content += ")\n"
-
-                try:
-                    with open(CONFIG_FILE, 'w') as f:
-                        f.write(config_content)
-                except Exception as e:
-                    print(f"{RED}Error al escribir configuración: {e}{RESET}")
-                    sys.exit(1)
-
-                # Si no hay nada seleccionado, apagamos el servicio
-                if not selected_sinks and not selected_sources:
-                    print(f"{YELLOW}No hay dispositivos seleccionados. Deteniendo servicio combinado...{RESET}")
-                    run_cmd(['systemctl', '--user', 'stop', SERVICE_NAME])
-                    print(f"{GREEN}✔ Combinación desactivada.{RESET}")
+                ok, message = apply_selection(selected_sinks, selected_sources)
+                if ok:
+                    print(f"{GREEN}✔ {message}{RESET}")
                 else:
-                    print(f"{BLUE}Reiniciando servicio de audio combinado...{RESET}")
-                    ret, _, err = run_cmd(['systemctl', '--user', 'restart', SERVICE_NAME])
-                    if ret == 0:
-                        print(f"{GREEN}✔ ¡Combinación de dispositivos de audio aplicada con éxito!{RESET}")
-                    else:
-                        print(f"{RED}Error al iniciar el servicio: {err}{RESET}")
+                    print(f"{RED}✗ {message}{RESET}")
+                    exit_code = 1
                 break
             
             # Incrementar el paso de animación con cada tecla pulsada también
@@ -331,6 +371,7 @@ def main():
         # Asegurarse de volver a mostrar el cursor al salir
         sys.stdout.write("\033[?25h")
         sys.stdout.flush()
+    return exit_code
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())
